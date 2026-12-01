@@ -21,6 +21,7 @@ type ListArgs struct {
 type LinkArgs struct {
 	IP       string
 	Header   http.Header
+	Method   string
 	Type     string
 	Redirect bool
 }

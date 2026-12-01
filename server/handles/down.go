@@ -32,6 +32,7 @@ func Down(c *gin.Context) {
 		link, _, err := fs.Link(c.Request.Context(), rawPath, model.LinkArgs{
 			IP:       c.ClientIP(),
 			Header:   c.Request.Header,
+			Method:   c.Request.Method,
 			Type:     c.Query("type"),
 			Redirect: true,
 		})
@@ -62,6 +63,7 @@ func Proxy(c *gin.Context) {
 		}
 		link, file, err := fs.Link(c.Request.Context(), rawPath, model.LinkArgs{
 			Header: c.Request.Header,
+			Method: c.Request.Method,
 			Type:   c.Query("type"),
 		})
 		if err != nil {

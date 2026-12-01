@@ -335,7 +335,7 @@ func (h *Handler) handleGetHeadPost(w http.ResponseWriter, r *http.Request) (sta
 	// Let ServeContent determine the Content-Type header.
 	storage, _ := fs.GetStorage(reqPath, &fs.GetStoragesArgs{})
 	if storage.GetStorage().Webdav302() {
-		link, _, err := fs.Link(ctx, reqPath, model.LinkArgs{IP: utils.ClientIP(r), Header: r.Header, Redirect: true})
+		link, _, err := fs.Link(ctx, reqPath, model.LinkArgs{IP: utils.ClientIP(r), Header: r.Header, Method: r.Method, Redirect: true})
 		if err != nil {
 			return http.StatusInternalServerError, err
 		}
@@ -352,7 +352,7 @@ func (h *Handler) handleGetHeadPost(w http.ResponseWriter, r *http.Request) (sta
 		}
 	}
 
-	link, _, err := fs.Link(ctx, reqPath, model.LinkArgs{Header: r.Header})
+	link, _, err := fs.Link(ctx, reqPath, model.LinkArgs{Header: r.Header, Method: r.Method})
 	if err != nil {
 		return http.StatusInternalServerError, err
 	}

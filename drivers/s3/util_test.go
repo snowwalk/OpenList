@@ -10,11 +10,165 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/internal/stream"
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/credentials"
+	"github.com/aws/aws-sdk-go/aws/request"
 	"github.com/aws/aws-sdk-go/aws/session"
-	awss3 "github.com/aws/aws-sdk-go/service/s3"
 )
+
+func TestLinkSignsProxyRequestsWithOriginalMethod(t *testing.T) {
+	for _, tt := range []struct {
+		method    string
+		operation string
+	}{
+		{method: http.MethodGet, operation: "GetObject"},
+		{method: http.MethodHead, operation: "HeadObject"},
+	} {
+		t.Run(tt.method, func(t *testing.T) {
+			d := newTestS3Driver(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			})
+			d.WebProxy = true
+			d.UserAgent = "S3 Browser"
+			d.linkClient = d.getClient(ClientTypeLink)
+
+			var signedMethod string
+			var signedOperation string
+			d.linkClient.Handlers.Sign.PushBack(func(r *request.Request) {
+				signedMethod = r.HTTPRequest.Method
+				signedOperation = r.Operation.Name
+			})
+			link, err := d.Link(context.Background(), &model.Object{Path: "backup.json"}, model.LinkArgs{Method: tt.method})
+			if err != nil {
+				t.Fatalf("Link() error = %v", err)
+			}
+			if signedMethod != tt.method || signedOperation != tt.operation {
+				t.Errorf("signed request = %s %s, want %s %s", signedOperation, signedMethod, tt.operation, tt.method)
+			}
+			if got := link.Header.Get("User-Agent"); got != "S3 Browser" {
+				t.Errorf("User-Agent = %q, want %q", got, "S3 Browser")
+			}
+			if got := link.Header.Get("Authorization"); got == "" {
+				t.Error("proxy link has no Authorization header")
+			}
+		})
+	}
+}
+
+func TestListV1SkipsDirectoryMarkers(t *testing.T) {
+	d := newTestS3Driver(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeTestXML(t, w, `<ListObjectsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+			<IsTruncated>false</IsTruncated>
+			<Contents>
+				<Key>folder/</Key>
+				<Size>0</Size>
+				<LastModified>2026-12-01T00:00:00Z</LastModified>
+			</Contents>
+			<Contents>
+				<Key>folder/file.txt</Key>
+				<Size>4</Size>
+				<LastModified>2026-12-01T00:00:00Z</LastModified>
+			</Contents>
+		</ListObjectsResult>`)
+	})
+
+	objs, err := d.listV1("folder", model.ListArgs{})
+	if err != nil {
+		t.Fatalf("listV1() error = %v", err)
+	}
+	if len(objs) != 1 || objs[0].GetName() != "file.txt" || objs[0].IsDir() {
+		t.Fatalf("listV1() returned %#v, want only file.txt", objs)
+	}
+}
+
+func TestGetChecksDirectoryWhenHeadHasNoETag(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		path        string
+		listContent string
+		wantDir     bool
+	}{
+		{
+			name: "directory marker",
+			path: "webdav",
+			listContent: `<Contents>
+				<Key>webdav/</Key>
+				<Size>0</Size>
+				<LastModified>2026-12-01T00:00:00Z</LastModified>
+			</Contents>`,
+			wantDir: true,
+		},
+		{name: "empty file without ETag", path: "empty", wantDir: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := newTestS3Driver(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead {
+					w.Header().Set("Content-Length", "0")
+					w.Header().Set("Last-Modified", "Tue, 01 Dec 2026 10:11:26 GMT")
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				writeTestXML(t, w, `<ListObjectsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+					<IsTruncated>false</IsTruncated>`+tt.listContent+`</ListObjectsResult>`)
+			})
+			d.ListObjectVersion = "v2"
+
+			obj, err := d.Get(context.Background(), tt.path)
+			if err != nil {
+				t.Fatalf("Get() error = %v", err)
+			}
+			if obj.IsDir() != tt.wantDir {
+				t.Errorf("Get().IsDir() = %v, want %v", obj.IsDir(), tt.wantDir)
+			}
+		})
+	}
+}
+
+func TestPutUsesConfiguredUserAgent(t *testing.T) {
+	const content = "backup content"
+	uploaded := false
+	d := newTestS3Driver(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			t.Errorf("request method = %s, want PUT", r.Method)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if got := r.Header.Get("User-Agent"); got != "S3 Browser" {
+			t.Errorf("User-Agent = %q, want %q", got, "S3 Browser")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read upload body: %v", err)
+		}
+		if string(body) != content {
+			t.Errorf("upload body = %q, want %q", body, content)
+		}
+		uploaded = true
+		w.Header().Set("ETag", `"uploaded"`)
+		w.WriteHeader(http.StatusOK)
+	})
+	d.UserAgent = "S3 Browser"
+	d.client = d.getClient(ClientTypeNormal)
+
+	file := &stream.FileStream{
+		Obj: &model.Object{
+			Name: "backup.json",
+			Size: int64(len(content)),
+		},
+		Reader:   strings.NewReader(content),
+		Mimetype: "application/json",
+	}
+	if err := d.Put(context.Background(), &model.Object{Path: "/"}, file, func(float64) {}); err != nil {
+		t.Fatalf("Put() error = %v", err)
+	}
+	if !uploaded {
+		t.Fatal("upload request was not received")
+	}
+}
 
 func TestCopyFileUsesCopyObjectAtLimit(t *testing.T) {
 	copyRequests := 0
@@ -200,10 +354,13 @@ func newTestS3Driver(t *testing.T, handler http.HandlerFunc) *S3 {
 	if err != nil {
 		t.Fatalf("create AWS session: %v", err)
 	}
-	return &S3{
+	d := &S3{
 		Addition: Addition{Bucket: "bucket"},
-		client:   awss3.New(sess),
+		Session:  sess,
 	}
+	d.client = d.getClient(ClientTypeNormal)
+	d.linkClient = d.getClient(ClientTypeLink)
+	return d
 }
 
 func writeTestXML(t *testing.T, w http.ResponseWriter, body string) {

@@ -58,13 +58,15 @@ const (
 func (d *S3) getClient(clientType int) *s3.S3 {
 	client := s3.New(d.Session)
 	if d.UserAgent != "" {
-		client.Handlers.Build.PushBack(func(r *request.Request) {
+		setUserAgent := func(r *request.Request) {
 			r.HTTPRequest.Header.Set("User-Agent", d.UserAgent)
-		})
+		}
+		client.Handlers.Build.PushBack(setUserAgent)
+		client.Handlers.Sign.PushFront(setUserAgent)
 	}
 	if clientType == ClientTypeLink && d.CustomHost != "" {
 		client.Handlers.Build.PushBack(func(r *request.Request) {
-			if r.HTTPRequest.Method != http.MethodGet {
+			if r.HTTPRequest.Method != http.MethodGet && r.HTTPRequest.Method != http.MethodHead {
 				return
 			}
 			//判断CustomHost是否以http://或https://开头
@@ -138,6 +140,9 @@ func (d *S3) listV1(dirPath string, args model.ListArgs) ([]model.Obj, error) {
 			files = append(files, &file)
 		}
 		for _, object := range listObjectsResult.Contents {
+			if strings.HasSuffix(*object.Key, "/") {
+				continue
+			}
 			name := path.Base(*object.Key)
 			if !args.S3ShowPlaceholder && (name == getPlaceholderName(d.Placeholder) || name == d.Placeholder) {
 				continue

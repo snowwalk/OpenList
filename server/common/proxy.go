@@ -47,7 +47,21 @@ func Proxy(w http.ResponseWriter, r *http.Request, link *model.Link, file model.
 	}
 
 	//transparent proxy
+	etag := GetEtag(file, file.GetSize())
+	w.Header().Set("Etag", etag)
+	done, rangeHeader := net.CheckPreconditions(w, r, file.ModTime(), true)
+	if done {
+		return nil
+	}
 	header := net.ProcessHeader(r.Header, link.Header)
+	for _, name := range []string{"If-Match", "If-Unmodified-Since", "If-None-Match", "If-Modified-Since", "If-Range"} {
+		header.Del(name)
+	}
+	if rangeHeader == "" {
+		header.Del("Range")
+	} else {
+		header.Set("Range", rangeHeader)
+	}
 	res, err := net.RequestHttp(r.Context(), r.Method, header, link.URL)
 	if err != nil {
 		return err
@@ -55,6 +69,7 @@ func Proxy(w http.ResponseWriter, r *http.Request, link *model.Link, file model.
 	defer res.Body.Close()
 
 	maps.Copy(w.Header(), res.Header)
+	w.Header().Set("Etag", etag)
 	w.Header().Set("Content-Disposition", utils.GenerateContentDisposition(file.GetName()))
 	w.WriteHeader(res.StatusCode)
 	if r.Method == http.MethodHead {

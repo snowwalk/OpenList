@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/http"
 	"net/url"
 	stdpath "path"
 	"strings"
@@ -105,8 +106,14 @@ func (d *S3) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*mo
 	}
 
 	req, _ := d.linkClient.GetObjectRequest(input)
+	if args.Method == http.MethodHead {
+		req, _ = d.linkClient.HeadObjectRequest(&s3.HeadObjectInput{
+			Bucket: &d.Bucket,
+			Key:    &path,
+		})
+	}
 	if req == nil {
-		return nil, fmt.Errorf("failed to create GetObject request")
+		return nil, fmt.Errorf("failed to create S3 object request")
 	}
 	var link model.Link
 	var err error
@@ -198,7 +205,7 @@ func (d *S3) Remove(ctx context.Context, obj model.Obj) error {
 }
 
 func (d *S3) Put(ctx context.Context, dstDir model.Obj, s model.FileStreamer, up driver.UpdateProgress) error {
-	uploader := s3manager.NewUploader(d.Session)
+	uploader := s3manager.NewUploaderWithClient(d.client)
 	if s.GetSize() > s3manager.MaxUploadParts*s3manager.DefaultUploadPartSize {
 		uploader.PartSize = s.GetSize() / (s3manager.MaxUploadParts - 1)
 	}
@@ -270,20 +277,23 @@ func (d *S3) Get(ctx context.Context, path string) (model.Obj, error) {
 		Bucket: &d.Bucket,
 		Key:    &key,
 	}
-	headOutput, err := d.client.HeadObjectWithContext(ctx, headInput)
-	if err == nil {
-		// Object exists as a file
+	headOutput, headErr := d.client.HeadObjectWithContext(ctx, headInput)
+	var headObj *model.Object
+	if headErr == nil {
 		fileName := stdpath.Base(path)
-		return &model.Object{
+		headObj = &model.Object{
 			Name:     fileName,
 			Size:     *headOutput.ContentLength,
 			Modified: *headOutput.LastModified,
 			Path:     path,
-		}, nil
+		}
+		if aws.Int64Value(headOutput.ContentLength) != 0 || aws.StringValue(headOutput.ETag) != "" {
+			return headObj, nil
+		}
 	}
 	var awsErr awserr.Error
-	if errors.As(err, &awsErr) && awsErr.Code() != "NotFound" {
-		return nil, errors.WithMessage(err, "failed to head object")
+	if errors.As(headErr, &awsErr) && awsErr.Code() != "NotFound" {
+		return nil, errors.WithMessage(headErr, "failed to head object")
 	}
 
 	// If HeadObject fails with 404, check if it's a directory
@@ -326,6 +336,9 @@ func (d *S3) Get(ctx context.Context, path string) (model.Obj, error) {
 			IsFolder: true,
 			Path:     path,
 		}, nil
+	}
+	if headObj != nil {
+		return headObj, nil
 	}
 	return nil, errs.ObjectNotFound
 }
